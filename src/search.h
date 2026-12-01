@@ -77,6 +77,8 @@ private:
     struct History {
         int16_t butterfly[COLOR_NB][SQUARE_NB][SQUARE_NB];
         int16_t continuation[PIECE_NB][SQUARE_NB][PIECE_NB][SQUARE_NB];
+        // Which piece captured on which square, ordered against the victim type.
+        int16_t capture[PIECE_NB][SQUARE_NB][PIECE_TYPE_NB + 1];
         Move counter[PIECE_NB][SQUARE_NB];
         void clear();
     };
@@ -100,7 +102,8 @@ private:
     int qsearch(Position& pos, int alpha, int beta, int ply, Stack* ss);
     void score_moves(const Position& pos, ScoredMove* list, int count, Move ttMove, Stack* ss) const;
     int history_value(const Position& pos, Move move, Stack* ss) const;
-    void update_quiet_stats(const Position& pos, Move bestMove, int depth, Stack* ss,
-                            ScoredMove* list, int tried);
+    int capture_history(const Position& pos, Move move) const;
+    void update_stats(const Position& pos, Move bestMove, int depth, Stack* ss,
+                      ScoredMove* list, int tried);
     void update_history(int16_t& entry, int bonus) const;
 };

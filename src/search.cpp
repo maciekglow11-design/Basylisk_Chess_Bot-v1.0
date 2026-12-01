@@ -251,6 +251,15 @@ int Search::history_value(const Position& pos, Move move, Stack* ss) const {
     return value;
 }
 
+// Statystyka zbić: która bierka bije na jakim polu jakiego rodzaju bierkę.
+int Search::capture_history(const Position& pos, Move move) const {
+    const Piece attacker = pos.piece_on(move.from());
+    const Piece victim = move.flags() == FLAG_EN_PASSANT
+        ? make_piece(~pos.side_to_move(), PAWN) : pos.piece_on(move.to());
+    const int victimType = victim == NO_PIECE ? PIECE_TYPE_NB : piece_type(victim);
+    return history->capture[attacker][move.to()][victimType];
+}
+
 void Search::score_moves(const Position& pos, ScoredMove* list, int count, Move ttMove,
                          Stack* ss) const {
     const Color us = pos.side_to_move();
@@ -270,7 +279,7 @@ void Search::score_moves(const Position& pos, ScoredMove* list, int count, Move 
                 value += SeeValue[promotion_piece_type(move.promo())];
             list[i].seeValue = see_ge(pos, move, 0) ? 1 : -1;
             const int attacker = SeeValue[piece_type(pos.piece_on(move.from()))];
-            const int base = value * 1000 - attacker;
+            const int base = value * 1000 - attacker + capture_history(pos, move) / 4;
             list[i].score = list[i].seeValue >= 0 ? 500'000'000 + base : -100'000'000 + base;
             continue;
         }
@@ -294,19 +303,31 @@ void Search::score_moves(const Position& pos, ScoredMove* list, int count, Move 
     }
 }
 
-void Search::update_quiet_stats(const Position& pos, Move bestMove, int depth, Stack* ss,
-                                ScoredMove* list, int tried) {
+void Search::update_stats(const Position& pos, Move bestMove, int depth, Stack* ss,
+                          ScoredMove* list, int tried) {
+    const Color us = pos.side_to_move();
+    const int bonus = std::min(16 * depth * depth + 32 * depth, 1200);
+
+    // Zbicie trafia do statystyki zbić i nie jest "cichym" posunięciem, więc nie
+    // trafia do tablic killerów ani historii posunięć cichych.
+    const Piece victim = bestMove.flags() == FLAG_EN_PASSANT
+        ? make_piece(~us, PAWN) : pos.piece_on(bestMove.to());
+    if (victim != NO_PIECE || bestMove.promo()) {
+        const Piece attacker = pos.piece_on(bestMove.from());
+        const int victimType = victim == NO_PIECE ? PIECE_TYPE_NB : piece_type(victim);
+        update_history(history->capture[attacker][bestMove.to()][victimType], bonus);
+        return;
+    }
+
     if (ss->killers[0] != bestMove) {
         ss->killers[1] = ss->killers[0];
         ss->killers[0] = bestMove;
     }
 
-    const Color us = pos.side_to_move();
     const Piece piece = pos.piece_on(bestMove.from());
     if (ss->movedPiece != NO_PIECE && ss->currentMove && ss->currentMove != MOVE_NULL)
         history->counter[ss->movedPiece][ss->currentMove.to()] = bestMove;
 
-    const int bonus = std::min(16 * depth * depth + 32 * depth, 1200);
     update_history(history->butterfly[us][bestMove.from()][bestMove.to()], bonus);
     if (ss->movedPiece != NO_PIECE && ss->currentMove && ss->currentMove != MOVE_NULL)
         update_history(history->continuation[ss->movedPiece][ss->currentMove.to()][piece]
@@ -398,9 +419,12 @@ int Search::negamax(Position& pos, int depth, int alpha, int beta, int ply, bool
         if (depth <= 8 && staticEval - (75 + 60 * depth) + (improving ? 45 : 0) >= beta)
             return staticEval;
 
-        // Posunięcie puste.
+        // Posunięcie puste. Zugzwang grozi tylko wtedy, gdy strona na posunięciu
+        // nie ma figur poza pionkami – liczy się jej materiał, nie przeciwnika.
+        const Color stm = pos.side_to_move();
         if (depth >= 3 && staticEval >= beta && pos.halfmove_clock() < 90
-            && (pos.pieces(KNIGHT) | pos.pieces(BISHOP) | pos.pieces(ROOK) | pos.pieces(QUEEN))) {
+            && (pos.pieces(KNIGHT, stm) | pos.pieces(BISHOP, stm) | pos.pieces(ROOK, stm)
+                | pos.pieces(QUEEN, stm))) {
             const int reduction = 4 + depth / 4 + std::min(3, (staticEval - beta) / 180);
             ss->currentMove = MOVE_NULL;
             ss->movedPiece = NO_PIECE;
@@ -471,23 +495,6 @@ int Search::negamax(Position& pos, int depth, int alpha, int beta, int ply, bool
             }
         }
 
-        // Singular extensions: pogłębiaj ruch z TT, gdy jest wyraźnie jedynym
-        // sensownym posunięciem (sprawdzenie własnym oknem wyszukiwania).
-        int extension = 0;
-        if (!rootNode && move == ttMove && depth >= 6 && pvNode
-            && std::abs(ttValue) < VALUE_MATE - MAX_PLY && ttBound == BOUND_LOWER
-            && ttDepth >= depth - 3) {
-            const int singularBeta = alpha / 2 + beta / 2;
-            const int singularDepth = (depth - 1) / 2;
-            pos.make_move(move);
-            const int singularScore = -negamax(pos, singularDepth, -singularBeta,
-                                               -singularBeta + 1, ply + 1, cutNode, ss + 1);
-            pos.unmake_move(move);
-            if (shared->stop.load(std::memory_order_relaxed)) return 0;
-            if (singularScore < singularBeta)
-                extension = 1;
-        }
-
         if (move.flags() == FLAG_CASTLE && !pos.legal(move))
             continue;
 
@@ -502,7 +509,7 @@ int Search::negamax(Position& pos, int depth, int alpha, int beta, int ply, bool
         (ss + 1)->currentMove = move;
         (ss + 1)->movedPiece = movedPiece;
 
-        const int newDepth = depth - 1 + extension;
+        const int newDepth = depth - 1;
         int score;
 
         if (legalMoves == 1) {
@@ -514,6 +521,10 @@ int Search::negamax(Position& pos, int depth, int alpha, int beta, int ply, bool
                 if (pvNode) --reduction;
                 if (!improving) ++reduction;
                 if (cutNode) ++reduction;
+                // Killers i posunięcia z dobrą historią rzadko są stratą czasu,
+                // więc redukujemy je ostrożniej.
+                if (move == ss->killers[0] || move == ss->killers[1]) --reduction;
+                reduction -= std::clamp(history_value(pos, move, ss) / 1400, -2, 2);
                 reduction = std::clamp(reduction, 0, std::max(0, newDepth - 1));
             }
 
@@ -543,8 +554,7 @@ int Search::negamax(Position& pos, int depth, int alpha, int beta, int ply, bool
             ss->pvLen = childLength + 1;
 
             if (score >= beta) {
-                if (isQuiet)
-                    update_quiet_stats(pos, move, depth, ss, list, i);
+                update_stats(pos, move, depth, ss, list, i);
                 break;
             }
         }
@@ -690,6 +700,7 @@ void Search::run_iterative(Position& pos, int maxDepth) {
     int previousScore = 0;
     int completed = 0;
     Move previousRootMove = MOVE_NONE;
+    double bestMoveChanges = 0.0;
     const int startDepth = helperId > 0 ? 1 + (helperId % 3) : 1;
 
 
@@ -721,18 +732,9 @@ void Search::run_iterative(Position& pos, int maxDepth) {
         }
 
         const Move rootMove = rootStack->pvLen > 0 ? rootStack->pv[0] : MOVE_NONE;
-        const bool unstable = completed > 0
-            && ((previousRootMove && rootMove != previousRootMove)
-                || std::abs(score - previousScore) >= 90);
-        if (!silent && unstable
-            && shared->useTimeLimit.load(std::memory_order_relaxed)
-            && !shared->pondering.load(std::memory_order_relaxed)) {
-            const int softLimit = shared->softLimitMs.load(std::memory_order_relaxed);
-            const int hardLimit = shared->hardLimitMs.load(std::memory_order_relaxed);
-            if (softLimit < hardLimit)
-                shared->softLimitMs.store(std::min(hardLimit,
-                    softLimit + std::max(5, softLimit / 4)), std::memory_order_relaxed);
-        }
+        // Jak często zmienia się najlepszy ruch – miara niestabilności pozycji.
+        bestMoveChanges = bestMoveChanges * 0.7
+            + (completed > 0 && rootMove != previousRootMove ? 1.0 : 0.0);
         if (rootMove)
             publish(rootMove, depth);
         previousRootMove = rootMove;
@@ -766,12 +768,17 @@ void Search::run_iterative(Position& pos, int maxDepth) {
 
         if (std::abs(score) > VALUE_MATE - MAX_PLY)
             return;
-        if (!silent && shared->useTimeLimit.load(std::memory_order_relaxed)
-            && !shared->pondering.load(std::memory_order_relaxed)
-            && shared->softLimitMs.load(std::memory_order_relaxed) > 0
-            && elapsed_ms() >= shared->softLimitMs.load(std::memory_order_relaxed) && depth >= 5)
-
-            return;
+        if (!silent && depth >= 5
+            && shared->useTimeLimit.load(std::memory_order_relaxed)
+            && !shared->pondering.load(std::memory_order_relaxed)) {
+            const int softLimit = shared->softLimitMs.load(std::memory_order_relaxed);
+            const int hardLimit = shared->hardLimitMs.load(std::memory_order_relaxed);
+            // Niestabilny korzeń (najlepszy ruch wciąż się zmienia) dostaje więcej czasu.
+            const int effective = std::min(hardLimit,
+                int(softLimit * (1.0 + 0.35 * bestMoveChanges)));
+            if (softLimit > 0 && elapsed_ms() >= effective)
+                return;
+        }
     }
 }
 
