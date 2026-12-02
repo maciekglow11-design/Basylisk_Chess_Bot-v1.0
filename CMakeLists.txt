@@ -51,6 +51,7 @@ add_executable(Basylisk
     src/position.cpp
     src/tt.cpp
     src/eval.cpp
+    src/strategy.cpp
     src/search.cpp
     src/uci.cpp
     src/nnue.cpp

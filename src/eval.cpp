@@ -1,5 +1,8 @@
 #include "eval.h"
+
 #include "nnue.h"
+#include "strategy.h"
+
 #include <algorithm>
 #include <cstdlib>
 
@@ -20,47 +23,6 @@ namespace Eval {
             PSQT[QUEEN][i] = 5;
             PSQT[KING][i] = (r < 2 ? 30 : 0) - std::abs(f - 4) * 10;
         }
-    }
-
-    static int evaluate_pawns(const Position& pos, Color c) {
-        int score = 0;
-        Bitboard pawns = pos.pieces(PAWN, c);
-        while (pawns) {
-            Square s = pop_lsb(pawns);
-            int r = s / 8, f = s % 8;
-            // Pionki wolne
-            Bitboard front = 0;
-            if (c == WHITE) {
-                for (int rr = r + 1; rr < 8; ++rr) front |= 0xFFULL << (rr * 8);
-            } else {
-                for (int rr = r - 1; rr >= 0; --rr) front |= 0xFFULL << (rr * 8);
-            }
-            const Bitboard adjacent_files =
-                (f > 0 ? 0x0101010101010101ULL << (f - 1) : 0)
-              | (0x0101010101010101ULL << f)
-              | (f < 7 ? 0x0101010101010101ULL << (f + 1) : 0);
-            const bool passed = !(pos.pieces(PAWN, ~c) & front & adjacent_files);
-            if (passed) score += 20 + (c == WHITE ? r : 7 - r) * 10;
-            // Izolowane
-            Bitboard adj = 0;
-            if (f > 0) adj |= 0x0101010101010101ULL << (f - 1);
-            if (f < 7) adj |= 0x0101010101010101ULL << (f + 1);
-            if (!(pos.pieces(PAWN, c) & adj)) score -= 15;
-        }
-        return score;
-    }
-
-    static int evaluate_mobility(const Position& pos, Color c) {
-        int score = 0;
-        Bitboard occ = pos.occupancy();
-        for (PieceType pt : {KNIGHT, BISHOP, ROOK, QUEEN}) {
-            Bitboard pieces = pos.pieces(pt, c);
-            while (pieces) {
-                Square s = pop_lsb(pieces);
-                score += popcount(pos.attacks_from(pt, s, occ) & ~pos.pieces(c)) * 2;
-            }
-        }
-        return score;
     }
 
     static int castling_phase(const Position& pos) {
@@ -124,20 +86,42 @@ namespace Eval {
         return bonus * phase / 100;
     }
 
-    int evaluate(const Position& pos) {
+    namespace {
+        const StyleWeights NEUTRAL_STYLE{};
+    }
+
+    // Wspólny szkielet: NNUE (jeśli wczytane) + warstwy strategiczne.
+    int evaluate(const Position& pos, const EvalContext* ctx) {
         const int phase = castling_phase(pos);
         const int castlingBonus[2] = {
             castling_development_bonus(pos, WHITE, phase),
             castling_development_bonus(pos, BLACK, phase),
         };
-        // NNUE does not encode castling rights, so add their value on top.
-        if (NNUE::is_loaded()) {
-            const int castlingEval = castlingBonus[WHITE] - castlingBonus[BLACK];
-            // NNUE already returns a side-to-move score; orient only the handcrafted bonus.
-            return NNUE::evaluate(pos)
-                + (pos.side_to_move() == WHITE ? castlingEval : -castlingEval);
+        const int castlingEval = castlingBonus[WHITE] - castlingBonus[BLACK];
+
+        // Warstwy 2 i 3 wchodzą wyłącznie jako ograniczona poprawka w centypionach,
+        // więc nie mogą nadpisać taktyki ani wyniku NNUE.
+        const bool layers = ctx && ctx->active();
+        EvalFeatures features;
+        int extra = 0;
+        if (layers) {
+            collect_features(pos, features);
+            if (ctx->style && ctx->styleScale > 0)
+                extra += style_term(features, *ctx->style) * ctx->styleScale / 100;
+            if (ctx->strategy && ctx->waypointScale > 0 && ctx->strategy->count > 0)
+                extra += waypoint_eval(*ctx->strategy, features) * ctx->waypointScale / 100;
+            extra = std::clamp(extra, -HYBRID_TOTAL_CAP, HYBRID_TOTAL_CAP);
         }
 
+        const int side = pos.side_to_move() == WHITE ? 1 : -1;
+
+        if (NNUE::is_loaded()) {
+            // NNUE does not encode castling rights, so add their value on top.
+            return NNUE::evaluate(pos) + side * (castlingEval + extra);
+        }
+
+        const StyleWeights& style = (layers && ctx->style && ctx->styleScale > 0)
+            ? *ctx->style : NEUTRAL_STYLE;
         int score[2] = {0, 0};
 
         for (Color c : {WHITE, BLACK}) {
@@ -150,8 +134,8 @@ namespace Eval {
                     score[c] += PieceValue[pt] + PSQT[pt][idx];
                 }
             }
-            score[c] += evaluate_pawns(pos, c);
-            score[c] += evaluate_mobility(pos, c);
+            score[c] += features.pawnScore[c] * style.pawnStructure / 100;
+            score[c] += features.mobility[c] * 2 * style.mobility / 100;
             score[c] += castlingBonus[c];
             // Bezpieczeństwo króla
             Square ksq = pos.king_square(c);
@@ -161,7 +145,10 @@ namespace Eval {
             // Para gońców
             if (popcount(pos.pieces(BISHOP, c)) >= 2) score[c] += 30;
         }
+
         int eval = score[WHITE] - score[BLACK];
+        if (layers)
+            eval += extra;
         return (pos.side_to_move() == WHITE) ? eval : -eval;
     }
 }

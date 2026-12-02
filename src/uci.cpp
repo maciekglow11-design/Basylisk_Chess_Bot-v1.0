@@ -94,8 +94,20 @@ void UCI::loop() {
             print_line("option name OwnBook type check default true");
             print_line("option name SyzygyPath type string default <empty>");
             print_line("option name SyzygyProbeLimit type spin default 7 min 0 max 7");
+            print_line("option name Style type spin default 40 min 0 max 100");
+            print_line("option name StyleMode type spin default 0 min 0 max 4");
+            print_line("option name Waypoints type spin default 40 min 0 max 100");
+            print_line("option name Entropy type spin default 50 min 0 max 100");
+            print_line("option name OCDSDelta type spin default 50 min 0 max 200");
+            print_line("option name OCDSMinDepth type spin default 8 min 1 max 64");
+            print_line("option name OCDSVerify type spin default 50 min 10 max 100");
+            print_line("option name OCDSMaxMoves type spin default 6 min 1 max 12");
             print_line("info string NNUE " + NNUE::status());
             print_line("info string Book " + Book::status());
+            print_line("info string Hybrid style " + std::to_string(Strategy.styleStrength)
+                       + " waypoints " + std::to_string(Strategy.waypointStrength)
+                       + " entropy " + std::to_string(Strategy.entropyStrength)
+                       + " ocds " + std::to_string(Strategy.ocdsDelta));
             print_line("uciok");
         } else if (command == "isready") {
             print_line("readyok");
@@ -156,6 +168,33 @@ void UCI::loop() {
                 int limit = 0;
                 if (parse_int(value, limit) && limit >= 0 && limit <= 7)
                     TBCardinality = limit;
+            } else if (name == "Style" || name == "Waypoints" || name == "Entropy") {
+                int percent = 0;
+                if (parse_int(value, percent) && percent >= 0 && percent <= 100) {
+                    if (name == "Style") Strategy.styleStrength = percent;
+                    else if (name == "Waypoints") Strategy.waypointStrength = percent;
+                    else Strategy.entropyStrength = percent;
+                }
+            } else if (name == "StyleMode") {
+                int mode = 0;
+                if (parse_int(value, mode) && mode >= 0 && mode <= 4)
+                    Strategy.styleMode = mode;
+            } else if (name == "OCDSDelta") {
+                int delta = 0;
+                if (parse_int(value, delta) && delta >= 0 && delta <= 200)
+                    Strategy.ocdsDelta = delta;
+            } else if (name == "OCDSMinDepth") {
+                int depth = 0;
+                if (parse_int(value, depth) && depth >= 1 && depth <= 64)
+                    Strategy.ocdsMinDepth = depth;
+            } else if (name == "OCDSVerify") {
+                int percent = 0;
+                if (parse_int(value, percent) && percent >= 10 && percent <= 100)
+                    Strategy.ocdsVerifyPct = percent;
+            } else if (name == "OCDSMaxMoves") {
+                int count = 0;
+                if (parse_int(value, count) && count >= 1 && count <= 12)
+                    Strategy.ocdsMaxMoves = count;
             }
         } else if (command == "evalcheck") {
             // Tymczasowy test: ocena inkrementalna vs liczba od zera.
@@ -183,6 +222,8 @@ void UCI::loop() {
         } else if (command == "eval") {
             print_line("info string NNUE evaluation: " + std::to_string(Eval::evaluate(position))
                        + " cp (side to move)");
+        } else if (command == "strategy") {
+            search.describe_strategy(position);
         } else if (command == "position") {
             stop_and_join(search, worker);
             if (!handle_position(line, position))

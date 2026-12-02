@@ -1,6 +1,7 @@
 #pragma once
 
 #include "position.h"
+#include "strategy.h"
 #include "tbprobe.h"
 #include "tt.h"
 #include <atomic>
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 
 inline std::mutex UCIOutputMutex;
@@ -64,12 +66,26 @@ public:
         ScoredMove scoredMoves[MAX_MOVES];
     };
 
+    // Jeden ruch korzenia z pełnym wynikiem iteracji; filtr OCDS porównuje
+    // wszystkie ruchy korzenia, nie tylko PV.
+    struct RootMove {
+        Move move = MOVE_NONE;
+        int score = -32000;
+        int previousScore = -32000;
+        int bound = -32000;      // certyfikowane dolne ograniczenie (OCDS)
+        int entropy = 0;
+        bool certified = false;
+    };
+
     void init();
     void clear();
     void go(const Position& pos, const SearchLimits& limits, int threads = 1);
     void stop();
     void ponderhit();
     Move best_move() const { return best; }
+
+    // Diagnostyka warstw strategicznych dla bieżącej pozycji (komenda UCI).
+    void describe_strategy(const Position& pos);
 
     void wait() {}
 
@@ -90,8 +106,24 @@ private:
     bool silent = false;
     int helperId = 0;
 
+    // --- warstwa hybrydowa -------------------------------------------------
+    StyleManager style;
+    StrategicContext strategy;
+    EvalContext evalCtx;
+    std::vector<RootMove> rootMoves;
+    int stableDepth = 0;   // ostatnia w pełni ukończona iteracja
+    int lastScore = 0;
+    bool haveLastScore = false;
+    int entropyBudget = 0; // pozostałe rozszerzenia entropijne w iteracji
+    int entropyUsed = 0;   // licznik rozszerzeń entropijnych w wyszukiwaniu
+    Move ocdsChoice = MOVE_NONE;
+    int ocdsDepth = 0;
+
     void run_iterative(Position& pos, int maxDepth);
     void publish(Move move, int depth);
+
+    // 1. OCDS: certyfikacja dolnych ograniczeń ruchów korzenia.
+    void certify_and_select(Position& pos, int depth, Stack* rootStack);
 
     bool should_stop();
     int elapsed_ms() const;

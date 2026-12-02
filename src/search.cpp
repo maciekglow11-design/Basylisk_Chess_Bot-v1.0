@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -145,6 +146,15 @@ void Search::init() {
 void Search::clear() {
     if (history)
         history->clear();
+    style.reset();
+    strategy.clear();
+    evalCtx = EvalContext{};
+    rootMoves.clear();
+    stableDepth = 0;
+    lastScore = 0;
+    haveLastScore = false;
+    ocdsChoice = MOVE_NONE;
+    ocdsDepth = 0;
     TT.new_search();
 }
 
@@ -292,14 +302,18 @@ void Search::score_moves(const Position& pos, ScoredMove* list, int count, Move 
             list[i].score = 299'000'000;
             continue;
         }
-        const Piece piece = pos.piece_on(move.from());
         if (ss->movedPiece != NO_PIECE && ss->currentMove && ss->currentMove != MOVE_NULL
             && move == history->counter[ss->movedPiece][ss->currentMove.to()]) {
             list[i].score = 298'000'000;
             continue;
         }
-        list[i].score = 100'000'000 + history_value(pos, move, ss)
-                      + (piece == make_piece(us, PAWN) ? 0 : 0);
+
+        int ordering = history_value(pos, move, ss);
+        // Warstwa 3: ruchy prowadzące do celu strategicznego trafiają wyżej,
+        // ale poniżej killerów i statystyki historii (skala ~12x mniejsza).
+        if (strategy.active)
+            ordering += waypoint_move_bonus(pos, move, strategy) * 12;
+        list[i].score = 100'000'000 + ordering;
     }
 }
 
@@ -364,7 +378,7 @@ int Search::negamax(Position& pos, int depth, int alpha, int beta, int ply, bool
     ss->pvLen = 0;
 
     if (ply >= MAX_PLY_SEARCH)
-        return Eval::evaluate(pos);
+        return Eval::evaluate(pos, &evalCtx);
     if (!rootNode && pos.is_draw())
         return 0;
 
@@ -408,8 +422,21 @@ int Search::negamax(Position& pos, int depth, int alpha, int beta, int ply, bool
     else if (ttHit && tte.eval != VALUE_NONE)
         staticEval = tte.eval;
     else
-        staticEval = Eval::evaluate(pos);
+        staticEval = Eval::evaluate(pos, &evalCtx);
     ss->staticEval = staticEval;
+
+    // Warstwa 4: węzły o wysokiej entropii decyzyjnej (dużo dobrych odpowiedzi,
+    // duże napięcie) dostają dodatkową głębokość, ale tylko w PV, tylko raz na
+    // ścieżkę (budżet iteracji) i nigdy w szachu, gdzie liczy się taktyka.
+    if (Strategy.entropyStrength > 0 && pvNode && !inCheck && depth >= 6
+        && ply <= 12 && entropyBudget > 0) {
+        const int threshold = 175 - Strategy.entropyStrength * 15 / 100;
+        if (measure_entropy(pos).value >= threshold) {
+            ++depth;
+            --entropyBudget;
+            ++entropyUsed;
+        }
+    }
 
     const bool improving = !inCheck && ply >= 2 && ss[-2].staticEval != VALUE_NONE
                         && staticEval > ss[-2].staticEval;
@@ -581,7 +608,7 @@ int Search::qsearch(Position& pos, int alpha, int beta, int ply, Stack* ss) {
     ss->pvLen = 0;
 
     if (ply >= MAX_PLY_SEARCH)
-        return Eval::evaluate(pos);
+        return Eval::evaluate(pos, &evalCtx);
     if (pos.is_draw())
         return 0;
 
@@ -604,7 +631,7 @@ int Search::qsearch(Position& pos, int alpha, int beta, int ply, Stack* ss) {
     Move bestMove = MOVE_NONE;
     ss->staticEval = VALUE_NONE;
     if (!inCheck) {
-        bestScore = Eval::evaluate(pos);
+        bestScore = Eval::evaluate(pos, &evalCtx);
         ss->staticEval = bestScore;
         if (bestScore >= beta)
             return bestScore;
@@ -693,54 +720,275 @@ int Search::qsearch(Position& pos, int alpha, int beta, int ply, Stack* ss) {
     return bestScore;
 }
 
+// ===========================================================================
+// 1. OCDS safety filter (root move certification).
+//
+// Każdy kandydat korzenia w pasmie `delta` od najlepszego wyniku jest
+// weryfikowany płytkim przeszukiwaniem o pełnym oknie (verifyDepth ~ 50%
+// głębokości nominalnej). Płytki wynik jest pesymistycznym oszacowaniem:
+// ruch, który po zejściu na mniejszą głębokość załamuje się o więcej niż
+// `delta` względem najlepszego, jest odrzucany. To właśnie "klątwa
+// zwycięzcy": wysoki wynik z pełnej iteracji nie może wygrać wyboru, jeśli
+// nie utrzymuje się przy weryfikacji.
+// ===========================================================================
+void Search::certify_and_select(Position& pos, int depth, Stack* rootStack) {
+    if (rootMoves.empty() || depth < 3)
+        return;
+
+    std::stable_sort(rootMoves.begin(), rootMoves.end(),
+        [](const RootMove& a, const RootMove& b) { return a.score > b.score; });
+
+    const bool enabled = Strategy.ocdsDelta > 0 && rootMoves.size() > 1
+        && depth >= Strategy.ocdsMinDepth
+        && std::abs(rootMoves[0].score) < VALUE_MATE - MAX_PLY
+        && !pos.in_check()
+        && !shared->stop.load(std::memory_order_relaxed);
+    if (!enabled)
+        return;
+
+    const int threshold = rootMoves[0].score - Strategy.ocdsDelta;
+    int verifyDepth = depth * Strategy.ocdsVerifyPct / 100;
+    verifyDepth = std::max(2, std::min(verifyDepth, depth - 1));
+
+    Stack* child = rootStack + 1;
+    int candidates = 0;
+    int certifiedCount = 0;
+
+    for (RootMove& rm : rootMoves) {
+        if (rm.score < threshold)
+            break;
+        if (candidates >= Strategy.ocdsMaxMoves)
+            break;
+        if (shared->stop.load(std::memory_order_relaxed))
+            return;   // brak czasu: zostaje zwykły najlepszy ruch
+
+        const Piece moved = pos.piece_on(rm.move.from());
+        pos.make_move(rm.move);
+        child->currentMove = rm.move;
+        child->movedPiece = moved;
+        // Warstwa 4 karmi warstwę 1: bardziej złożone gałęzie są weryfikowane
+        // głębiej, bo tam właśnie kryje się niestabilność oceny.
+        const int extra = rm.entropy > 175 ? std::max(1, verifyDepth / 4) : 0;
+        const int vd = std::min(depth - 1, verifyDepth + extra);
+        // Pełne okno, nie null-window: płytki wynik jest odporniejszy na szum
+        // 1-centypionowego okna i daje porównywalne "pesymistyczne" oceny.
+        const int value = -negamax(pos, vd, -VALUE_INFINITE, VALUE_INFINITE, 1, false, child);
+        pos.unmake_move(rm.move);
+
+        if (shared->stop.load(std::memory_order_relaxed))
+            return;
+
+        rm.bound = value;
+        rm.certified = value >= threshold;
+        if (rm.certified)
+            ++certifiedCount;
+        ++candidates;
+    }
+
+    if (candidates == 0)
+        return;
+
+    int bestBound = -VALUE_INFINITE;
+    for (int i = 0; i < candidates; ++i)
+        bestBound = std::max(bestBound, rootMoves[i].bound);
+
+    // Nigdy nie wybieramy ruchu, którego dolne ograniczenie spada o więcej niż
+    // delta poniżej najlepszego certyfikowanego ograniczenia.
+    for (int i = 0; i < candidates; ++i) {
+        if (rootMoves[i].bound >= bestBound - Strategy.ocdsDelta) {
+            ocdsChoice = rootMoves[i].move;
+            ocdsDepth = depth;
+            break;
+        }
+    }
+
+    if (!silent && ocdsChoice) {
+        std::lock_guard<std::mutex> lock(UCIOutputMutex);
+        std::cout << "info string ocds depth " << depth
+                  << " verify " << verifyDepth
+                  << " threshold " << threshold
+                  << " candidates " << candidates
+                  << " certified " << certifiedCount
+                  << " best-bound " << bestBound
+                  << " choice " << move_to_uci(ocdsChoice) << std::endl;
+    }
+}
+
 void Search::run_iterative(Position& pos, int maxDepth) {
     auto stack = std::make_unique<Stack[]>(MAX_PLY + 4);
     Stack* rootStack = stack.get() + 2;
+    Stack* childStack = stack.get() + 3;
 
-    int previousScore = 0;
+    entropyUsed = 0;
+    rootStack->pvLen = 0;
+    rootStack->currentMove = MOVE_NONE;
+    rootStack->movedPiece = NO_PIECE;
+    rootStack->inCheck = pos.in_check();
+    rootStack->staticEval = rootStack->inCheck ? VALUE_NONE : Eval::evaluate(pos, &evalCtx);
+
+    // Lista ruchów korzenia powstaje raz na wyszukiwanie. Wstępna kolejność to
+    // statyczna ocena dziecka plus premia za kierunek strategiczny (warstwa 3).
+    if (rootMoves.empty()) {
+        Move legal[MAX_MOVES];
+        const int count = MoveGen::generate_legal(pos, legal);
+        rootMoves.reserve(count);
+        for (int i = 0; i < count; ++i) {
+            RootMove rm;
+            rm.move = legal[i];
+            pos.make_move(legal[i]);
+            rm.entropy = measure_entropy(pos).value;
+            rm.previousScore = -Eval::evaluate(pos, &evalCtx);
+            pos.unmake_move(legal[i]);
+            rm.previousScore += waypoint_move_bonus(pos, legal[i], strategy) * 6;
+            rm.score = rm.previousScore;
+            rootMoves.push_back(rm);
+        }
+        std::stable_sort(rootMoves.begin(), rootMoves.end(),
+            [](const RootMove& a, const RootMove& b) { return a.score > b.score; });
+    }
+
+    // Bezpiecznik: gdy wyszukiwanie zostanie zatrzymane przed ukończeniem
+    // pierwszej iteracji, gramy najlepszy ruch wg oceny statycznej, a nie
+    // przypadkowy pierwszy ruch z generatora.
+    if (!rootMoves.empty())
+        best = rootMoves[0].move;
+
     int completed = 0;
+    int lastIterationMs = 0;
     Move previousRootMove = MOVE_NONE;
     double bestMoveChanges = 0.0;
     const int startDepth = helperId > 0 ? 1 + (helperId % 3) : 1;
 
-
     for (int depth = startDepth; depth <= maxDepth; ++depth) {
+        // Prognoza czasu: jeśli kolejna iteracja najprawdopodobniej nie zmieści
+        // się w budżecie, kończymy teraz i zostawiamy resztę na certyfikację.
+        if (Strategy.ocdsDelta > 0 && completed >= 2 && lastIterationMs > 0 && !silent
+            && shared->useTimeLimit.load(std::memory_order_relaxed)
+            && !shared->pondering.load(std::memory_order_relaxed)) {
+            const int softLimit = shared->softLimitMs.load(std::memory_order_relaxed);
+            const int hardLimit = shared->hardLimitMs.load(std::memory_order_relaxed);
+            if (softLimit > 0) {
+                const int deadline = std::min(hardLimit, softLimit * 8 / 10);
+                if (deadline - elapsed_ms() < lastIterationMs * 3 / 2)
+                    break;
+            }
+        }
+        const int iterationStart = elapsed_ms();
         seldepth = 0;
         for (int i = 0; i < MAX_PLY + 4; ++i)
             stack[i].pvLen = 0;
+        entropyBudget = 2 + depth / 3;
+
+        for (RootMove& rm : rootMoves)
+            rm.previousScore = rm.score;
+        std::stable_sort(rootMoves.begin(), rootMoves.end(),
+            [](const RootMove& a, const RootMove& b) { return a.previousScore > b.previousScore; });
 
         int alpha = -VALUE_INFINITE;
         int beta = VALUE_INFINITE;
-        if (depth >= 4 && completed >= 3 && std::abs(previousScore) < VALUE_MATE - MAX_PLY) {
-            alpha = std::max(-VALUE_INFINITE, previousScore - 22);
-            beta = std::min(VALUE_INFINITE, previousScore + 22);
+        if (depth >= 5 && completed >= 4 && std::abs(lastScore) < VALUE_MATE - MAX_PLY) {
+            alpha = std::max(-VALUE_INFINITE, lastScore - 22);
+            beta = std::min(VALUE_INFINITE, lastScore + 22);
         }
 
-        int score = 0;
-        while (true) {
-            score = negamax(pos, depth, alpha, beta, 0, false, rootStack);
-            if (shared->stop.load(std::memory_order_relaxed))
-                return;
-            if (score <= alpha) {
-                beta = (alpha + beta) / 2;
-                alpha = std::max(-VALUE_INFINITE, score - 45);
-            } else if (score >= beta) {
-                beta = std::min(VALUE_INFINITE, score + 45);
-            } else {
-                break;
+        // Miękki deadline iteracji: przy włączonym OCDS zostawiamy 20% budżetu
+        // na certyfikację korzenia i przerywamy iterację w środku, zamiast
+        // czekać na twardy limit (po nim certyfikacja nie ma już czasu).
+        int iterationDeadline = std::numeric_limits<int>::max();
+        if (!silent && shared->useTimeLimit.load(std::memory_order_relaxed)
+            && !shared->pondering.load(std::memory_order_relaxed)) {
+            const int softLimit = shared->softLimitMs.load(std::memory_order_relaxed);
+            const int hardLimit = shared->hardLimitMs.load(std::memory_order_relaxed);
+            if (softLimit > 0) {
+                const double reserve = Strategy.ocdsDelta > 0 ? 0.80 : 1.0;
+                iterationDeadline = std::min(hardLimit,
+                    int(softLimit * reserve * (1.0 + 0.35 * bestMoveChanges)));
             }
         }
 
-        const Move rootMove = rootStack->pvLen > 0 ? rootStack->pv[0] : MOVE_NONE;
+        int score = 0;
+        bool aborted = false;
+        bool outOfTime = false;
+
+        while (true) {
+            int a = alpha;
+            for (size_t i = 0; i < rootMoves.size(); ++i) {
+                if (Strategy.ocdsDelta > 0 && completed > 0
+                    && elapsed_ms() >= iterationDeadline) {
+                    outOfTime = true;
+                    break;
+                }
+                RootMove& rm = rootMoves[i];
+                const Piece moved = pos.piece_on(rm.move.from());
+                pos.make_move(rm.move);
+                childStack->currentMove = rm.move;
+                childStack->movedPiece = moved;
+
+                int value;
+                if (i == 0) {
+                    value = -negamax(pos, depth - 1, -beta, -a, 1, false, childStack);
+                } else {
+                    value = -negamax(pos, depth - 1, -a - 1, -a, 1, true, childStack);
+                    if (value > a && value < beta)
+                        value = -negamax(pos, depth - 1, -beta, -a, 1, false, childStack);
+                }
+                pos.unmake_move(rm.move);
+
+                if (shared->stop.load(std::memory_order_relaxed)) {
+                    aborted = true;
+                    break;
+                }
+
+                rm.score = value;
+                if (value > a) {
+                    a = value;
+                    rootStack->pv[0] = rm.move;
+                    const int length = std::min(childStack->pvLen, MAX_PLY - 1);
+                    std::copy_n(childStack->pv, length, rootStack->pv + 1);
+                    rootStack->pvLen = length + 1;
+                }
+            }
+            if (aborted || outOfTime)
+                break;
+            if (a <= alpha && alpha > -VALUE_INFINITE) {
+                beta = (alpha + beta) / 2;
+                alpha = std::max(-VALUE_INFINITE, a - 45);
+                continue;
+            }
+            if (a >= beta && beta < VALUE_INFINITE) {
+                beta = std::min(VALUE_INFINITE, a + 45);
+                continue;
+            }
+            score = a;
+            break;
+        }
+
+        if (aborted || outOfTime) {
+            // Iteracja przerwana w połowie: wracamy do ostatnich spójnych
+            // wyników, żeby certyfikacja nie mieszała różnych głębokości.
+            for (RootMove& rm : rootMoves)
+                rm.score = rm.previousScore;
+            std::stable_sort(rootMoves.begin(), rootMoves.end(),
+                [](const RootMove& a, const RootMove& b) { return a.previousScore > b.previousScore; });
+            if (aborted)
+                return;      // twardy stop: nie ma czasu na certyfikację
+            break;           // miękki stop: certyfikacja dostaje resztę budżetu
+        }
+
+        std::stable_sort(rootMoves.begin(), rootMoves.end(),
+            [](const RootMove& a, const RootMove& b) { return a.score > b.score; });
+
+        const Move rootMove = rootMoves[0].move;
         // Jak często zmienia się najlepszy ruch – miara niestabilności pozycji.
         bestMoveChanges = bestMoveChanges * 0.7
             + (completed > 0 && rootMove != previousRootMove ? 1.0 : 0.0);
-        if (rootMove)
-            publish(rootMove, depth);
+        publish(rootMove, depth);
         previousRootMove = rootMove;
         completed = depth;
-        previousScore = score;
-
+        stableDepth = depth;
+        lastScore = score;
+        haveLastScore = true;
+        lastIterationMs = std::max(1, elapsed_ms() - iterationStart);
 
         if (!silent) {
             const uint64_t nodes = shared->nodes.load(std::memory_order_relaxed);
@@ -767,19 +1015,29 @@ void Search::run_iterative(Position& pos, int maxDepth) {
         }
 
         if (std::abs(score) > VALUE_MATE - MAX_PLY)
-            return;
+            break;
         if (!silent && depth >= 5
             && shared->useTimeLimit.load(std::memory_order_relaxed)
             && !shared->pondering.load(std::memory_order_relaxed)) {
             const int softLimit = shared->softLimitMs.load(std::memory_order_relaxed);
             const int hardLimit = shared->hardLimitMs.load(std::memory_order_relaxed);
-            // Niestabilny korzeń (najlepszy ruch wciąż się zmienia) dostaje więcej czasu.
+            // Niestabilny korzeń dostaje więcej czasu. Przy włączonym OCDS
+            // rezerwujemy 20% budżetu na certyfikację ruchów korzenia.
+            const double reserve = Strategy.ocdsDelta > 0 ? 0.80 : 1.0;
             const int effective = std::min(hardLimit,
-                int(softLimit * (1.0 + 0.35 * bestMoveChanges)));
+                int(softLimit * reserve * (1.0 + 0.35 * bestMoveChanges)));
             if (softLimit > 0 && elapsed_ms() >= effective)
-                return;
+                break;
         }
     }
+
+    if (!silent && Strategy.entropyStrength > 0) {
+        std::lock_guard<std::mutex> lock(UCIOutputMutex);
+        std::cout << "info string entropy extensions " << entropyUsed << std::endl;
+    }
+
+    if (!silent && stableDepth > 0)
+        certify_and_select(pos, stableDepth, rootStack);
 }
 
 void Search::go(const Position& position, const SearchLimits& limits, int threads) {
@@ -806,6 +1064,21 @@ void Search::go(const Position& position, const SearchLimits& limits, int thread
     if (legalCount == 0)
         return;
     best = legal[0];
+
+    // --- warstwy 2-4: kontekst strategiczny dla tego posunięcia -------------
+    // Styl adaptuje się między posunięciami (nie w trakcie wyszukiwania), więc
+    // wagi są stałe przez cały `go`, a wątki pomocnicze dostają ich kopię.
+    rootMoves.clear();
+    stableDepth = 0;
+    ocdsChoice = MOVE_NONE;
+    ocdsDepth = 0;
+    style.observe(root, haveLastScore ? lastScore : NO_SCORE, Eval::evaluate(root));
+    style.update();
+    generate_waypoints(root, strategy);
+    evalCtx.strategy = &strategy;
+    evalCtx.style = &style.weights;
+    evalCtx.styleScale = std::clamp(Strategy.styleStrength, 0, 100);
+    evalCtx.waypointScale = std::clamp(Strategy.waypointStrength, 0, 100);
     const auto waitForPonder = [&] {
         if (!shared->pondering.load(std::memory_order_relaxed))
             return;
@@ -854,11 +1127,21 @@ void Search::go(const Position& position, const SearchLimits& limits, int thread
     const int maxDepth = limits.depth > 0 ? std::min(limits.depth, MAX_PLY_SEARCH)
                                           : MAX_PLY_SEARCH;
     if (!limits.infinite && limits.movetime > 0) {
+        // Przy włączonym OCDS 20% budżetu zostaje na certyfikację korzenia.
+        const int soft = Strategy.ocdsDelta > 0
+            ? std::max(1, limits.movetime * 80 / 100) : limits.movetime;
         shared->useTimeLimit.store(true, std::memory_order_relaxed);
-        shared->softLimitMs.store(limits.movetime, std::memory_order_relaxed);
+        shared->softLimitMs.store(soft, std::memory_order_relaxed);
         shared->hardLimitMs.store(limits.movetime, std::memory_order_relaxed);
     } else if (!limits.infinite && limits.depth <= 0) {
-        const int allocation = time_for_move(limits, root.side_to_move());
+        int allocation = time_for_move(limits, root.side_to_move());
+        if (allocation > 0 && Strategy.entropyStrength > 0) {
+            // Warstwa 4: pozycje o wysokiej entropii dostają więcej czasu,
+            // proste i wymuszone mniej (85%..130% nominalnej alokacji).
+            const int entropy = measure_entropy(root).value;
+            const int shift = (entropy - 140) * Strategy.entropyStrength / 100;
+            allocation = allocation * std::clamp(100 + shift / 2, 85, 130) / 100;
+        }
         if (allocation > 0) {
             const int remaining = root.side_to_move() == WHITE ? limits.wtime : limits.btime;
             const int increment = root.side_to_move() == WHITE ? limits.winc : limits.binc;
@@ -884,6 +1167,11 @@ void Search::go(const Position& position, const SearchLimits& limits, int thread
         worker->helperId = i;
         worker->silent = true;
         worker->history = std::make_unique<History>();
+        worker->strategy = strategy;
+        worker->style = style;
+        worker->evalCtx = evalCtx;
+        worker->evalCtx.strategy = &worker->strategy;
+        worker->evalCtx.style = &worker->style.weights;
         auto copy = std::make_shared<Position>(root);
         helpers.emplace_back([worker, copy, maxDepth]() {
             worker->run_iterative(*copy, maxDepth);
@@ -904,8 +1192,57 @@ void Search::go(const Position& position, const SearchLimits& limits, int thread
     for (auto& helper : helpers)
         helper.join();
 
-    const Move published(uint32_t(shared->bestResult.load(std::memory_order_relaxed)));
+    const uint64_t publishedRaw = shared->bestResult.load(std::memory_order_relaxed);
+    const Move published{ uint32_t(publishedRaw) };
+    const int publishedDepth = int(publishedRaw >> 32);
     if (published)
         best = published;
+    // Filtr OCDS wygrywa tylko wtedy, gdy jego certyfikacja jest co najmniej tak
+    // głęboka jak opublikowany wynik; przy wielu wątkach helper zwykle wygrywa.
+    if (ocdsChoice && ocdsDepth >= publishedDepth)
+        best = ocdsChoice;
+}
 
+// Diagnostyka: pokazuje, jak warstwy widzą bieżącą pozycję. Komenda czysto
+// informacyjna, nie zmienia stanu wyszukiwania.
+void Search::describe_strategy(const Position& pos) {
+    StyleManager probe = style;
+    probe.observe(pos, haveLastScore ? lastScore : NO_SCORE, Eval::evaluate(pos));
+    probe.update();
+
+    StrategicContext waypoints;
+    generate_waypoints(pos, waypoints);
+
+    EvalFeatures features;
+    collect_features(pos, features);
+    const int styleCp = style_term(features, probe.weights) * std::clamp(Strategy.styleStrength, 0, 100) / 100;
+    const int waypointCp = waypoint_eval(waypoints, features) * std::clamp(Strategy.waypointStrength, 0, 100) / 100;
+    const EntropyInfo entropy = measure_entropy(pos);
+
+    std::lock_guard<std::mutex> lock(UCIOutputMutex);
+    std::cout << "info string style " << style_name(probe.profile)
+              << " phase " << probe.phase
+              << " closed " << probe.closedness
+              << " aggression " << probe.aggression
+              << " volatility " << probe.volatility
+              << " | weights mob " << probe.weights.mobility
+              << " pawn " << probe.weights.pawnStructure
+              << " king " << probe.weights.kingSafety
+              << " init " << probe.weights.initiative
+              << " tension " << probe.weights.tension
+              << " disrupt " << probe.weights.disruption << std::endl;
+    for (int i = 0; i < waypoints.count; ++i) {
+        const Waypoint& wp = waypoints.wp[i];
+        std::cout << "info string waypoint " << i << ' ' << waypoint_name(wp.kind)
+                  << " weight " << wp.weight
+                  << " horizon " << wp.horizon
+                  << " targets " << popcount(wp.targets) << std::endl;
+    }
+    std::cout << "info string entropy " << entropy.value
+              << " branching " << entropy.branching
+              << " tension " << entropy.tension
+              << " | ocds delta " << Strategy.ocdsDelta
+              << " mindepth " << Strategy.ocdsMinDepth
+              << " | hybrid eval style " << styleCp
+              << " waypoints " << waypointCp << std::endl;
 }
