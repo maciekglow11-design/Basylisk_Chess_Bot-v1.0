@@ -27,6 +27,9 @@
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
 #include <immintrin.h>
 #define BASYLISK_HAS_AVX2_DISPATCH 1
+// AVX-512BW jest kompilowane jako osobne funkcje z atrybutem target, więc
+// binarka pozostaje przenośna, a wybór ścieżki odbywa się raz, przy starcie.
+#define BASYLISK_HAS_AVX512_DISPATCH 1
 #endif
 
 namespace NNUE::Stockfish2026 {
@@ -109,6 +112,20 @@ std::string networkFile;
 std::string networkError = "not loaded";
 std::atomic<uint64_t> networkGeneration{ 1 };
 thread_local CacheEntry accumulatorCache[kCacheSize];
+
+// Wykrywanie ISA wykonujemy raz. Wcześniej każde wywołanie update_row pytało o
+// AVX2 przez funkcję z lokalną statyczną, co przy ~20 aktualizacjach na węzeł
+// dawało miliony zbędnych wywołań.
+#if defined(BASYLISK_HAS_AVX2_DISPATCH)
+const bool cpuHasAvx2 = [] {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2");
+}();
+const bool cpuHasAvx512 = [] {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
+}();
+#endif
 
 int square_rank(Square square) { return square >> 3; }
 int square_file(Square square) { return square & 7; }
@@ -451,33 +468,47 @@ void sort_unique(std::vector<uint32_t>& indices) {
 // ... kings 640) and inside a group in ascending oriented-square order. The list
 // therefore needs no sort, which is the hottest part of the per-node feature
 // collection.
+// Wstawia wartość do listy zachowując porządek rosnący. Lista jest już
+// posortowana w obrębie grupy cech, więc cofanie to kilka zamian.
+inline void push_sorted(std::vector<uint32_t>& list, uint32_t value) {
+    list.push_back(value);
+    std::size_t index = list.size() - 1;
+    while (index > 0 && list[index - 1] > value) {
+        list[index] = list[index - 1];
+        --index;
+    }
+    list[index] = value;
+}
+
 void append_psq_features(const Position& pos, Color perspective, FeatureLists& features) {
     const Square kingSquare = pos.king_square(perspective);
     const unsigned orientation = king_orientation(perspective, kingSquare);
     const int bucketBase = king_bucket(perspective, kingSquare) * kPsNb;
 
+    // Cechy psq muszą być emitowane rosnąco, bo różnica względem pozycji
+    // rodzica liczy się bez sortowania. Wcześniej każda grupa przeglądała
+    // wszystkie 64 pola (640 iteracji na perspektywę); teraz iterujemy po
+    // bitach bierek i wstawiamy wynik na miejsce w obrębie grupy.
     for (int type = PAWN; type < KING; ++type) {
         for (int side = 0; side < 2; ++side) {
             const Color color = Color(piece_color(perspective) ^ side);
-            const Bitboard pieces = pos.pieces(PieceType(type), color);
+            Bitboard pieces = pos.pieces(PieceType(type), color);
             if (!pieces)
                 continue;
             const int base = bucketBase
                 + piece_square_offset(perspective, make_piece(color, PieceType(type)));
-            for (int oriented = 0; oriented < SQUARE_NB; ++oriented) {
-                const Square square = Square(unsigned(oriented) ^ orientation);
-                if (pieces & square_bb(square))
-                    features.psq.push_back(uint32_t(oriented + base));
+            while (pieces) {
+                const Square square = pop_lsb(pieces);
+                push_sorted(features.psq, uint32_t((unsigned(square) ^ orientation) + base));
             }
         }
     }
 
     const int kingBase = bucketBase + piece_square_offset(perspective, make_piece(WHITE, KING));
-    for (int oriented = 0; oriented < SQUARE_NB; ++oriented) {
-        const Square square = Square(unsigned(oriented) ^ orientation);
-        const Piece piece = pos.piece_on(square);
-        if (piece != NO_PIECE && piece_type(piece) == KING)
-            features.psq.push_back(uint32_t(oriented + kingBase));
+    Bitboard kings = pos.pieces(KING);
+    while (kings) {
+        const Square square = pop_lsb(kings);
+        push_sorted(features.psq, uint32_t((unsigned(square) ^ orientation) + kingBase));
     }
 }
 
@@ -576,8 +607,6 @@ void collect_features(const Position& pos, FeatureSnapshot& snapshot) {
 }
 
 #if defined(BASYLISK_HAS_AVX2_DISPATCH)
-bool avx2_available();
-
 // One feature row is 1024 int16 lanes, added for every feature that appears or
 // disappears when the accumulator is carried from parent to child. Doing that
 // scalar is the single most expensive part of the evaluation; with AVX2 it is
@@ -604,13 +633,31 @@ void update_row_avx2(int16_t* accumulator, const int8_t* row, int sign) {
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(accumulator + index + 16), valuesHigh);
     }
 }
+
+// AVX-512BW: 32 lanes per instruction instead of two half-width AVX2 ops, so
+// the per-feature accumulator update costs roughly half the instructions.
+__attribute__((target("avx512f,avx512bw")))
+void update_row_avx512(int16_t* accumulator, const int8_t* row, int sign) {
+    for (int index = 0; index < kL1; index += 32) {
+        const __m512i delta = _mm512_cvtepi8_epi16(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + index)));
+        __m512i values = _mm512_loadu_si512(reinterpret_cast<const void*>(accumulator + index));
+        values = sign > 0 ? _mm512_adds_epi16(values, delta)
+                          : _mm512_subs_epi16(values, delta);
+        _mm512_storeu_si512(reinterpret_cast<void*>(accumulator + index), values);
+    }
+}
 #endif
 
 void update_row(int16_t* accumulator, const std::vector<int8_t>& weights,
                 uint32_t feature, int sign) {
     const int8_t* row = weights.data() + std::size_t(feature) * kL1;
 #if defined(BASYLISK_HAS_AVX2_DISPATCH)
-    if (avx2_available()) {
+    if (cpuHasAvx512) {
+        update_row_avx512(accumulator, row, sign);
+        return;
+    }
+    if (cpuHasAvx2) {
         update_row_avx2(accumulator, row, sign);
         return;
     }
@@ -759,18 +806,37 @@ int32_t dot_product_avx2(const int8_t* weights, const uint8_t* input, int count)
     return sum;
 }
 
-bool avx2_available() {
-    static const bool supported = [] {
-        __builtin_cpu_init();
-        return __builtin_cpu_supports("avx2");
-    }();
-    return supported;
+// AVX-512BW: 64 bytes per vpmaddubsw instead of 32.
+__attribute__((target("avx512f,avx512bw")))
+int32_t dot_product_avx512(const int8_t* weights, const uint8_t* input, int count) {
+    const __m512i ones = _mm512_set1_epi16(1);
+    __m512i vectorSum = _mm512_setzero_si512();
+    int index = 0;
+    for (; index + 64 <= count; index += 64) {
+        const __m512i packedWeights = _mm512_loadu_si512(
+            reinterpret_cast<const void*>(weights + index));
+        const __m512i packedInput = _mm512_loadu_si512(
+            reinterpret_cast<const void*>(input + index));
+        const __m512i pairs = _mm512_maddubs_epi16(packedInput, packedWeights);
+        vectorSum = _mm512_add_epi32(vectorSum, _mm512_madd_epi16(pairs, ones));
+    }
+
+    alignas(64) int32_t partial[16];
+    _mm512_storeu_si512(reinterpret_cast<void*>(partial), vectorSum);
+    int32_t sum = 0;
+    for (int lane : partial)
+        sum += lane;
+    for (; index < count; ++index)
+        sum += int32_t(weights[index]) * int32_t(input[index]);
+    return sum;
 }
 #endif
 
 int32_t dot_product(const int8_t* weights, const uint8_t* input, int count) {
 #if defined(BASYLISK_HAS_AVX2_DISPATCH)
-    if (avx2_available())
+    if (cpuHasAvx512)
+        return dot_product_avx512(weights, input, count);
+    if (cpuHasAvx2)
         return dot_product_avx2(weights, input, count);
 #endif
     int32_t sum = 0;
@@ -869,11 +935,34 @@ void transformed_half_avx2(const int16_t* values, uint8_t* out) {
 }
 #endif
 
+#if defined(BASYLISK_HAS_AVX2_DISPATCH)
+__attribute__((target("avx512f,avx512bw")))
+void transformed_half_avx512(const int16_t* values, uint8_t* out) {
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i limit = _mm512_set1_epi16(255);
+    for (int index = 0; index < kL1 / 2; index += 32) {
+        __m512i first = _mm512_loadu_si512(reinterpret_cast<const void*>(values + index));
+        __m512i second = _mm512_loadu_si512(
+            reinterpret_cast<const void*>(values + index + kL1 / 2));
+        first = _mm512_min_epi16(_mm512_max_epi16(first, zero), limit);
+        second = _mm512_min_epi16(_mm512_max_epi16(second, zero), limit);
+        const __m512i product = _mm512_mullo_epi16(first, second);
+        const __m512i scaled = _mm512_srli_epi16(product, 9);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + index),
+                            _mm512_cvtusepi16_epi8(scaled));
+    }
+}
+#endif
+
 // Half of the feature-transformer output: the ClippedReLU pair product that
 // feeds the first hidden layer.
 void transformed_half(const int16_t* values, uint8_t* out) {
 #if defined(BASYLISK_HAS_AVX2_DISPATCH)
-    if (avx2_available()) {
+    if (cpuHasAvx512) {
+        transformed_half_avx512(values, out);
+        return;
+    }
+    if (cpuHasAvx2) {
         transformed_half_avx2(values, out);
         return;
     }

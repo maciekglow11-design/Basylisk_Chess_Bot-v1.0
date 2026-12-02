@@ -98,7 +98,7 @@ void UCI::loop() {
             print_line("option name StyleMode type spin default 0 min 0 max 4");
             print_line("option name Waypoints type spin default 40 min 0 max 100");
             print_line("option name Entropy type spin default 50 min 0 max 100");
-            print_line("option name OCDSDelta type spin default 50 min 0 max 200");
+            print_line("option name OCDSDelta type spin default 0 min 0 max 200");
             print_line("option name OCDSMinDepth type spin default 8 min 1 max 64");
             print_line("option name OCDSVerify type spin default 50 min 10 max 100");
             print_line("option name OCDSMaxMoves type spin default 6 min 1 max 12");

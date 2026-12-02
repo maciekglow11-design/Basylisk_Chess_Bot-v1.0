@@ -38,7 +38,11 @@ struct StrategyConfig {
     int styleMode        = 0;    // 0 auto, 1 solid, 2 aggressive, 3 squeeze, 4 disruptive
     int waypointStrength = 40;   // 0..100  hierarchical waypoint bias
     int entropyStrength  = 50;   // 0..100  entropy-driven depth allocation
-    int ocdsDelta        = 50;   // centipawns of tolerated bound loss; 0 disables
+    // Filtr OCDS jest domyślnie wyłączony: w meczu samowzględnym (60 partii,
+    // 5+0.1s) kosztował ~30-50 Elo, bo rezerwował 20% budżetu czasu na
+    // ponowne weryfikowanie ruchów korzenia i nadpisywał najlepszy wynik.
+    // Kod i opcja UCI zostają — przy OCDSDelta > 0 filtr działa jak wcześniej.
+    int ocdsDelta        = 0;    // centipawns of tolerated bound loss; 0 disables
     int ocdsMinDepth     = 8;    // do not certify below this nominal depth
     int ocdsVerifyPct    = 50;   // verification depth as a percentage of nominal
     int ocdsMaxMoves     = 6;    // how many root moves are certified

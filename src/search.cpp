@@ -210,7 +210,9 @@ int Search::time_for_move(const SearchLimits& limits, Color stm) const {
 
     const int moves_to_go = limits.movestogo > 0 ? std::min(limits.movestogo, 40) : 30;
     const int allocation = remaining / moves_to_go + increment * 3 / 4;
-    const int reserve = std::min(remaining / 20, 40 + increment / 2);
+    // Zapas na komunikację i przeciążenie CPU: przy zbyt małym marginesie
+    // silnik przegrywał partie przez przekroczenie czasu o kilka milisekund.
+    const int reserve = std::min(remaining / 10, 150 + increment);
     return std::max(1, std::min(allocation, remaining - reserve));
 }
 
@@ -471,6 +473,48 @@ int Search::negamax(Position& pos, int depth, int alpha, int beta, int ply, bool
         const int value = qsearch(pos, alpha, beta, ply, ss);
         if (value <= alpha)
             return value;
+    }
+
+    // ProbCut: jeśli tanie wyszukiwanie taktyczne z podniesionym progiem już
+    // przekracza beta, pełna iteracja na tej głębokości nie zmieni decyzji.
+    // Próg podnosimy o margines, więc fałszywe odcięcia są rzadkie, a oszczędność
+    // węzłów duża – to tania alternatywa dla pełnego przeszukania.
+    if (!pvNode && !inCheck && depth >= 5 && std::abs(beta) < VALUE_MATE - MAX_PLY) {
+        const int probBeta = std::min(beta + 200, VALUE_MATE - MAX_PLY - 1);
+        Move probPseudo[MAX_MOVES];
+        const int probCount = MoveGen::generate_pseudo(pos, probPseudo, true);
+        ScoredMove probMoves[MAX_MOVES];
+        for (int i = 0; i < probCount; ++i)
+            probMoves[i].move = probPseudo[i];
+        score_moves(pos, probMoves, probCount, ttMove, ss);
+
+        const Color probUs = pos.side_to_move();
+        for (int i = 0; i < probCount; ++i) {
+            const Move move = probMoves[i].move;
+            if (!see_ge(pos, move, probBeta - staticEval))
+                continue;
+
+            const Piece movedPiece = pos.piece_on(move.from());
+            pos.make_move(move);
+            if (pos.is_attacked(pos.king_square(probUs), pos.side_to_move())) {
+                pos.unmake_move(move);
+                continue;
+            }
+
+            (ss + 1)->currentMove = move;
+            (ss + 1)->movedPiece = movedPiece;
+            const int value = -qsearch(pos, -probBeta, -probBeta + 1, ply + 1, ss + 1);
+            pos.unmake_move(move);
+
+            if (shared->stop.load(std::memory_order_relaxed))
+                return 0;
+
+            if (value >= probBeta) {
+                TT.store(pos.key(), depth - 3, value_to_tt(value, ply), BOUND_LOWER, move,
+                         staticEval);
+                return value;
+            }
+        }
     }
 
     // Redukcja iteracyjna przy braku ruchu z tablicy transpozycji.
@@ -1145,7 +1189,9 @@ void Search::go(const Position& position, const SearchLimits& limits, int thread
         if (allocation > 0) {
             const int remaining = root.side_to_move() == WHITE ? limits.wtime : limits.btime;
             const int increment = root.side_to_move() == WHITE ? limits.winc : limits.binc;
-            const int reserve = std::min(remaining / 20, 40 + increment / 2);
+            // Ten sam zapas co w time_for_move, żeby twardy limit nie kończył
+            // partii przed czasem przy przeciążonym CPU.
+            const int reserve = std::min(remaining / 10, 150 + increment);
             const int hardBudget = std::max(1, remaining - reserve);
             shared->useTimeLimit.store(true, std::memory_order_relaxed);
             shared->softLimitMs.store(allocation, std::memory_order_relaxed);

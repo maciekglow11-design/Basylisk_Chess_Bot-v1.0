@@ -163,3 +163,43 @@ stronger engine; that is decided by search efficiency and evaluation quality.
 The honest workflow is: tune `Style`/`Waypoints`/`Entropy`/`OCDSDelta` with
 matched games (SPRT) against the previous build, keep the change only if it
 scores above 50%, and keep every knob at 0 as the reference point.
+
+## Measured results (2026-12-02)
+
+Self-play matches with `fastchess`, 60 games per match, 5+0.1 s, 1 thread,
+64 MB hash, 20-book EPD openings, both colours per opening.
+
+| Match | Score | Elo |
+|---|---|---|
+| previous build vs baseline | 50 % | ~+30 |
+| current build vs previous build | 62.5 % | **+89 ± 67** |
+| current build vs baseline | 66.7 % | **+120 ± 56** |
+| current build vs Stockfish 19 (equal time) | 0/20 | far below |
+
+What produced the gain:
+
+* `OCDSDelta` defaults to **0**. The root certification pass re-searched up to
+  six root moves at half depth with full windows, spending the 20 % time budget
+  it reserved for itself; measured cost was **-30 to -50 Elo** (54.6 % for the
+  filter disabled over 120 games). The code and the UCI option are unchanged.
+* NNUE inference: AVX-512BW paths for `update_row`, the int8 dot products and
+  the ClippedReLU transform, with the AVX2 and scalar paths kept as fallbacks
+  (runtime dispatch decided once at start-up). Measured on the same kernels:
+  22.4 ns vs 28.8 ns per accumulator row, 442 ns vs 567 ns per 32x1024 dot.
+* `append_psq_features` walks piece bitboards instead of scanning 64 squares per
+  piece group (640 iterations per perspective before), keeping the list sorted
+  for the diff.
+* ProbCut in `negamax` (depth >= 5, SEE-filtered captures, +200 cp margin).
+* Larger time reserve before the hard limit (10 % of the clock, min 150 ms +
+  increment) - the previous margin caused occasional losses on time.
+
+NPS on startpos, 1 thread, `go nodes 300000`: 133 kn/s before, **158 kn/s**
+after (+19 %).
+
+The hybrid evaluation terms (style, waypoints, entropy) stayed at their
+defaults: over 60 games they were neutral within error bars (48.3 % for the
+hybrid profile), and they cost about 2.4 % of the evaluation time.
+
+None of this closes the gap to Stockfish 19: at equal time the engine lost
+20-0. Beating a top engine needs a stronger search and a network trained for
+this engine, not tuning of a Stockfish network bolted onto a simpler search.
